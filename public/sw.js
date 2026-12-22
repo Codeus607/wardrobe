@@ -1,6 +1,6 @@
 // Network-first service worker for the app shell. The API and the photos are never cached here
 // (photos are cached by the browser itself: their URLs carry a version).
-const CACHE = 'wardrobe-1797961534';
+const CACHE = 'wardrobe-1797962713';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'hanger-192.png', 'manifest.webmanifest'];
 
 self.addEventListener('install', e => {

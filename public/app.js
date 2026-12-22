@@ -266,7 +266,14 @@ function editor(it, { reviewing }) {
         </div>
       </div>
       ${it.status === 'failed' ? `<p class="err-line">Failed: ${esc(it.error)}</p>` : ''}
-      ${cur.status === 'queued' || cur.status === 'processing' ? `<p class="muted small spin">${cur.status === 'queued' ? 'waiting for the home server' : 'being processed'}</p>` : ''}
+      ${cur.status === 'queued' || cur.status === 'processing' ? `<p class="muted small spin">${cur.status === 'queued' ? 'waiting for the home server' : 'being processed'}</p>` : `
+      <div class="fix">
+        <textarea data-hint rows="2" placeholder="Picture not right? Say what to fix (optional): keep the rip on the left knee · it's a hoodie, keep the hood · no sleeves">${esc(cur.hint)}</textarea>
+        <div class="row">
+          <button class="btn redo" data-act="redo">↻ regenerate${back ? (showBack ? ' back' : ' front') : ''}</button>
+          <button class="btn" data-act="cutout">just cut out my photo</button>
+        </div>
+      </div>`}
       <div class="fields">
         <label class="field full"><span>name</span><input data-f="name" value="${esc(val.name)}" placeholder="e.g. Navy oversized tee"></label>
         <label class="field"><span>category</span><select data-f="category"><option value=""></option>
@@ -288,14 +295,8 @@ function editor(it, { reviewing }) {
         <button class="btn" data-act="more">more…</button>
       </div>
       <div class="more" hidden>
-        <p class="small muted">Not right? Tell the AI what to fix (optional), then redo:</p>
-        <textarea data-hint placeholder="e.g. keep the rip on the left knee · it is a hoodie, keep the hood · the print is on the back">${esc(it.hint)}</textarea>
-        <div class="row" style="margin-top:8px">
-          <button class="btn" data-act="redo">iron again</button>
-          <button class="btn" data-act="cutout">just cut out my photo</button>
+        <div class="row">
           <label class="btn">new photo<input type="file" accept="image/*" data-act="replace" hidden></label>
-        </div>
-        <div class="row" style="margin-top:8px">
           ${back ? `<button class="btn" data-act="unlink">this has no back side</button>`
             : `<button class="btn" data-act="backof">is the back of…</button><label class="btn">add back photo<input type="file" accept="image/*" data-act="addback" hidden></label>`}
           <button class="btn danger" data-act="delete">delete</button>
@@ -357,13 +358,18 @@ function editor(it, { reviewing }) {
         act('back_of', { id: it.id, parent: +b.dataset.parent });
       return;
     }
-    const hint = () => $('[data-hint]', el).value;
+    const hint = () => $('[data-hint]', el)?.value || '';
+    const side = () => (showBack && back ? back : it).id; // regenerate the side on screen
     switch (b.dataset.act) {
       case 'save': return save(true);
       case 'more': $('.more', el).hidden = !$('.more', el).hidden; return;
       case 'flip': showBack = !showBack; draw(); return;
-      case 'redo': return act('redo', { id: it.id, mode: 'clean', hint: hint() });
-      case 'cutout': return act('redo', { id: it.id, mode: 'cutout', hint: hint() });
+      case 'redo':
+        toast('sent to the home server · about a minute');
+        return act('redo', { id: side(), mode: 'clean', hint: hint() });
+      case 'cutout':
+        toast('sent to the home server · about a minute');
+        return act('redo', { id: side(), mode: 'cutout', hint: hint() });
       case 'unlink': return act('unlink_back', { id: back.id });
       case 'delete':
         if (confirm('Delete "' + (it.name || 'this item') + '"' + (back ? ' and its back photo' : '') + '? The originals stay on the home server (in trash/).')) {

@@ -151,6 +151,11 @@ h2::before { content: "> "; color: var(--accent-2); }
 .sizebox { display: flex; gap: 6px; }
 .sizebox input { flex: 1; min-width: 0; }
 .ai { font-family: var(--mono); font-size: 0.7rem; color: var(--border); margin-top: 3px; }
+.fix { margin-top: 12px; }
+.fix textarea { width: 100%; background: var(--bg-code); border: 1px solid var(--border); border-radius: 5px; padding: 8px 10px; font-size: 0.85rem; resize: vertical; outline: none; }
+.fix textarea:focus { border-color: var(--app); }
+.fix .row { margin-top: 8px; }
+.btn.redo { border-color: var(--app); color: var(--app); }
 .err-line { color: var(--red); font-family: var(--mono); font-size: 0.8rem; margin: 10px 0 0; }
 .actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
 .actions .go { flex: 1; min-width: 140px; }
