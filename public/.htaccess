@@ -5,3 +5,9 @@ RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
 <Files "config.php">
   Require all denied
 </Files>
+# the app shell must always be checked with the server, or phones keep an old version for days
+<IfModule mod_headers.c>
+  <FilesMatch "\.(html|js|css|webmanifest)$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+</IfModule>
