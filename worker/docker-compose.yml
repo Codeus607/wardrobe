@@ -1,0 +1,19 @@
+# Wardrobe worker on the home server. Needs ComfyUI and Ollama on the same Docker network.
+services:
+  wardrobe-worker:
+    build: .
+    image: local/wardrobe-worker
+    container_name: wardrobe-worker
+    restart: unless-stopped
+    env_file: .env          # SITE_URL, WORKER_TOKEN (see .env.example)
+    environment:
+      DATA_DIR: /data
+      COMFY_URL: http://comfyui:8188
+      OLLAMA_URL: http://ollama:11434
+    volumes:
+      - ${WARDROBE_DATA:-/opt/docker/appdata/wardrobe}:/data
+    networks: [ai]
+networks:
+  ai:
+    name: ollama_ollama-net
+    external: true
