@@ -65,6 +65,29 @@ SHOES_PROMPT = (
     "Remove everything else: floor, feet, hands, boxes and other objects."
 )
 
+SIM_SIZE = (832, 1216)
+AVATAR_PROMPT = (
+    "Create a full-body 3D character of the man shown in the reference images, in the style of a modern life-simulation "
+    "video game: stylised soft 3D look, smooth clean shading, slightly simplified features, like a polished game avatar, "
+    "not a photo. Keep his recognisable identity: the same face shape, his glasses if he wears them, eyes, nose, his hair "
+    "style and hair colour, his beard, skin tone. Make him look fresh and youthful, around 30 years old, and give him an "
+    "athletic, fit, slightly muscular build with broad shoulders and a flat stomach. He stands straight facing the camera "
+    "in a relaxed confident pose with the arms slightly away from the body, with a friendly expression, wearing a plain "
+    "light grey fitted t-shirt and plain light grey shorts, barefoot. Clean studio lighting, plain soft grey background, "
+    "the whole body from head to feet visible and centred."
+)
+SLOT_WORDS = {
+    "tops": "{the} from image {n}",
+    "mid": "{the} from image {n} worn over the top",
+    "outer": "{the} from image {n} worn open over everything",
+    "bottom": "{the} from image {n}",
+    "dress": "{the} from image {n}",
+    "shoes": "{the} from image {n} on his feet",
+    "head": "{the} from image {n} on his head",
+    "other": "{the} from image {n}",
+}
+SLOT_ORDER = ["tops", "dress", "mid", "outer", "bottom", "shoes", "head", "other"]
+
 CATEGORIES = [
     "t-shirt", "long-sleeve", "tank top", "polo", "shirt",
     "sweater", "hoodie", "sweatshirt", "cardigan",
@@ -136,24 +159,33 @@ def site_post(action, data=None, files=None):
 
 # ---------- ComfyUI ----------
 
-def comfy_upload(path: Path) -> str:
-    with open(path, "rb") as f:
-        r = requests.post(f"{COMFY}/upload/image", files={"image": (f"wardrobe_{uuid.uuid4().hex[:10]}.jpg", f)},
-                          data={"overwrite": "true"}, timeout=60)
+def comfy_upload(src) -> str:
+    """src: a file path or a PIL image."""
+    if isinstance(src, Image.Image):
+        buf = io.BytesIO()
+        src.convert("RGB").save(buf, "PNG")
+        data = buf.getvalue()
+    else:
+        data = Path(src).read_bytes()
+    r = requests.post(f"{COMFY}/upload/image", files={"image": (f"wardrobe_{uuid.uuid4().hex[:10]}.png", data)},
+                      data={"overwrite": "true"}, timeout=60)
     r.raise_for_status()
     return r.json()["name"]
 
 
-def comfy_edit(src: Path, prompt: str) -> Image.Image:
-    name = comfy_upload(src)
+def comfy_edit(srcs, prompt: str, size=None) -> Image.Image:
+    """Qwen Image edit. srcs: one or more reference images (paths or PIL images).
+    size: (w, h) for a fixed output size, else the size of the first image."""
+    if not isinstance(srcs, (list, tuple)):
+        srcs = [srcs]
+    names = [comfy_upload(x) for x in srcs]
     g = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "qwen_image_2.1_turbo_int8_convrot.safetensors", "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_8b_int8_convrot.safetensors", "type": "qwen_image", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_2.1_vae_bf16.safetensors"}},
         "4": {"class_type": "QwenImage21Cache", "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
-        "5": {"class_type": "LoadImage", "inputs": {"image": name}},
         "6": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt,
-                                                                "negative_prompt": "", "resolution": 1024, "images.image_1": ["5", 0]}},
+                                                                "negative_prompt": "", "resolution": 1024}},
         "7": {"class_type": "CFGGuider", "inputs": {"model": ["4", 0], "positive": ["6", 0], "negative": ["6", 1], "cfg": 1}},
         "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
         "9": {"class_type": "ManualSigmas", "inputs": {"sigmas": "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"}},
@@ -163,6 +195,12 @@ def comfy_edit(src: Path, prompt: str) -> Image.Image:
         "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["3", 0]}},
         "13": {"class_type": "SaveImage", "inputs": {"images": ["12", 0], "filename_prefix": "wardrobe/edit"}},
     }
+    for n, name in enumerate(names, 1):
+        g[f"L{n}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        g["6"]["inputs"][f"images.image_{n}"] = [f"L{n}", 0]
+    if size:
+        g["14"] = {"class_type": "EmptyLatentImage", "inputs": {"width": size[0], "height": size[1], "batch_size": 1}}
+        g["11"]["inputs"]["latent_image"] = ["14", 0]
     r = requests.post(f"{COMFY}/prompt", json={"prompt": g}, timeout=60)
     if r.status_code != 200:
         raise RuntimeError(f"ComfyUI refused the job: {r.text[:500]}")
@@ -318,6 +356,94 @@ def make_images(job) -> Image.Image:
     return cut
 
 
+def on_white(path: Path) -> Image.Image:
+    c = Image.open(path).convert("RGBA")
+    bg = Image.new("RGBA", c.size, "white")
+    bg.alpha_composite(c)
+    return bg.convert("RGB")
+
+
+def make_avatar(job):
+    d = DATA / "avatar"
+    photos = d / "photos"
+    if job["photos"]:  # new photos: keep the old ones aside
+        if photos.exists():
+            photos.rename(d / f"photos-{int(time.time())}")
+        photos.mkdir(parents=True)
+        for n in range(1, job["photos"] + 1):
+            r = site_get("avatar_raw", n=n)
+            ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB").save(photos / f"photo-{n}.jpg", quality=95)
+    refs = sorted(photos.glob("photo-*.jpg"))
+    if not refs:
+        raise RuntimeError("no photos of you on the home server: upload some first")
+    prompt = AVATAR_PROMPT + (" Also: " + job["hint"].strip() if job.get("hint") else "")
+    img = comfy_edit(refs, prompt, SIM_SIZE)
+    if (d / "avatar.png").exists():
+        (d / "history").mkdir(exist_ok=True)
+        (d / "avatar.png").rename(d / "history" / f"avatar-{int(time.time())}.png")
+    img.save(d / "avatar.png")
+    return img
+
+
+def make_render(job):
+    avatar = DATA / "avatar" / "avatar.png"
+    if not avatar.exists():
+        raise RuntimeError("make your Sim first")
+    items = sorted(job["items"], key=lambda i: SLOT_ORDER.index(i["slot"]) if i["slot"] in SLOT_ORDER else 99)
+    refs, parts = [Image.open(avatar).convert("RGB")], []
+    for it in items:
+        cut = item_dir(it["id"]) / "cutout.png"
+        if not cut.exists():
+            raise RuntimeError(f"no picture for item {it['id']} on the home server")
+        refs.append(on_white(cut))
+        desc = " ".join(filter(None, ["/".join(it.get("colors", [])[:2]), it.get("name") or it.get("category") or "garment"]))
+        parts.append(SLOT_WORDS.get(it["slot"], SLOT_WORDS["other"]).format(the="the " + desc, n=len(refs)))
+    slots = {i["slot"] for i in items}
+    if "shoes" not in slots:
+        parts.append("plain white sneakers")
+    if not slots & {"tops", "dress", "mid", "outer"}:
+        parts.append("his plain light grey t-shirt")
+    if not slots & {"bottom", "dress"}:
+        parts.append("his plain light grey shorts")
+    prompt = (
+        "Dress the character from image 1 in these clothes: " + "; ".join(parts) + ". "
+        "Keep the character exactly the same: same face, glasses, hair, beard, body, proportions, pose, stylised 3D game "
+        "style, lighting and plain grey background. Copy each garment faithfully from its image: same colour, fabric, "
+        "pattern, print, logos, cut and details, fitted naturally to his body. Whole body from head to feet visible."
+    )
+    if job.get("hint"):
+        prompt += " Also: " + job["hint"].strip()
+    img = comfy_edit(refs, prompt, SIM_SIZE)
+    out = DATA / "renders"
+    out.mkdir(exist_ok=True)
+    img.save(out / f"{job['id']}.png")
+    return img
+
+
+def sim_jobs(data):
+    """Avatar and outfit renders: GPU work, done before the GPU goes to the tagger."""
+    if data.get("avatar"):
+        try:
+            site_post("avatar_claim")
+            t = time.time()
+            img = make_avatar(data["avatar"])
+            site_post("avatar_result", files={"avatar": ("avatar.webp", web_copy(img, "WEBP", 88, 1400), "image/webp")})
+            log(f"new Sim ready in {time.time() - t:.0f} s")
+        except Exception as e:
+            traceback.print_exc()
+            site_post("avatar_fail", {"error": str(e)[:300]})
+    for job in data.get("renders", []):
+        try:
+            site_post("render_claim", {"id": job["id"]})
+            t = time.time()
+            img = make_render(job)
+            site_post("render_result", {"id": job["id"]}, files={"render": ("render.webp", web_copy(img, "WEBP", 88, 1400), "image/webp")})
+            log(f"outfit render {job['id']} ready in {time.time() - t:.0f} s")
+        except Exception as e:
+            traceback.print_exc()
+            site_post("render_fail", {"id": job["id"], "error": str(e)[:300]})
+
+
 def process(jobs):
     done = []
     for job in jobs:
@@ -388,7 +514,13 @@ def main():
     log(f"wardrobe worker started: {SITE}, vision {VISION_MODEL}, cut-out {REMBG_MODEL}")
     while True:
         try:
-            jobs = site_get("jobs").json()["jobs"]
+            data = site_get("jobs").json()
+            jobs = data["jobs"]
+            if data.get("avatar") or data.get("renders"):
+                sim_jobs(data)
+                if not jobs:
+                    comfy_free()
+                continue
             if jobs:
                 process(jobs)
                 continue  # look again straight away: more may have arrived

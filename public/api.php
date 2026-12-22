@@ -84,6 +84,16 @@ function db(): PDO
             items TEXT NOT NULL,                  -- {"top": 12, "bottom": 7, ...}
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS renders (
+            id INTEGER PRIMARY KEY,
+            items TEXT NOT NULL,                  -- {"tops": 12, "bottom": 7, ...}
+            hint TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued', -- queued, processing, ready, failed
+            error TEXT NOT NULL DEFAULT '',
+            img INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS tokens (
             hash TEXT PRIMARY KEY,
@@ -91,6 +101,8 @@ function db(): PDO
             last_used INTEGER NOT NULL
         );
     SQL);
+    if (!in_array('render_id', array_column($pdo->query('PRAGMA table_info(outfits)')->fetchAll(), 'name'), true))
+        $pdo->exec('ALTER TABLE outfits ADD COLUMN render_id INTEGER');
     return $pdo;
 }
 
@@ -99,6 +111,55 @@ function q(string $sql, array $args = []): PDOStatement
     $st = db()->prepare($sql);
     $st->execute($args);
     return $st;
+}
+
+function meta(string $k, string $default = ''): string
+{
+    $v = q('SELECT v FROM meta WHERE k = ?', [$k])->fetchColumn();
+    return $v === false ? $default : (string)$v;
+}
+
+function set_meta(array $kv): void
+{
+    foreach ($kv as $k => $v) q('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', [$k, (string)$v]);
+}
+
+function avatar_state(): array
+{
+    return ['status' => meta('avatar_status', 'none'), 'img' => (int)meta('avatar_img', '0'),
+            'error' => meta('avatar_error'), 'hint' => meta('avatar_hint'), 'updated_at' => (int)meta('avatar_updated', '0')];
+}
+
+function render_row(int $id): array
+{
+    return q('SELECT * FROM renders WHERE id = ?', [$id])->fetch() ?: fail('Render not found', 404);
+}
+
+function public_render(array $r): array
+{
+    return ['id' => (int)$r['id'], 'items' => json_decode($r['items'], true) ?: [], 'hint' => $r['hint'], 'status' => $r['status'],
+            'error' => $r['error'], 'img' => (int)$r['img'], 'created_at' => (int)$r['created_at']];
+}
+
+function slot_items(array $in): array
+{
+    $out = [];
+    foreach ($in as $slot => $id) {
+        $slot = preg_replace('/[^a-z]/', '', (string)$slot);
+        $id = (int)$id;
+        if ($slot !== '' && $id && q('SELECT 1 FROM items WHERE id = ? AND parent_id IS NULL', [$id])->fetchColumn()) $out[$slot] = $id;
+    }
+    ksort($out);
+    return $out;
+}
+
+function save_upload(array $f, string $dest): void
+{
+    if ($f['error'] !== UPLOAD_ERR_OK) fail('The upload failed (code ' . $f['error'] . ')');
+    if ($f['size'] > MAX_UPLOAD) fail('Photo too large');
+    $info = @getimagesize($f['tmp_name']);
+    if (!$info || !in_array($info[2], [IMAGETYPE_JPEG, IMAGETYPE_WEBP, IMAGETYPE_PNG], true)) fail('Not a photo');
+    move_uploaded_file($f['tmp_name'], $dest);
 }
 
 function item(int $id): array
@@ -145,7 +206,55 @@ function worker(string $action): never
                        FROM items i LEFT JOIN items p ON p.id = i.parent_id
                        WHERE i.job = 1 AND i.status = 'queued' ORDER BY i.id LIMIT 10")->fetchAll();
             foreach ($rows as &$r) { $r['id'] = (int)$r['id']; $r['tag'] = (bool)$r['tag']; $r['back'] = (bool)$r['back']; }
-            out(['jobs' => $rows]);
+            unset($r);
+            q("UPDATE renders SET status = 'queued' WHERE status = 'processing' AND updated_at < ?", [$now - 1800]);
+            if (meta('avatar_status') === 'processing' && (int)meta('avatar_updated') < $now - 1800) set_meta(['avatar_status' => 'queued']);
+            $avatar = null;
+            if (meta('avatar_status') === 'queued')
+                $avatar = ['photos' => count(glob(DATA_DIR . '/raw/avatar-*.jpg') ?: []), 'hint' => meta('avatar_hint')];
+            $renders = [];
+            foreach (q("SELECT * FROM renders WHERE status = 'queued' ORDER BY id LIMIT 5")->fetchAll() as $r) {
+                $its = [];
+                foreach (json_decode($r['items'], true) ?: [] as $slot => $iid) {
+                    $it = q('SELECT id, name, category, colors FROM items WHERE id = ?', [(int)$iid])->fetch();
+                    if ($it) $its[] = ['id' => (int)$it['id'], 'slot' => $slot, 'name' => $it['name'], 'category' => $it['category'],
+                                       'colors' => json_decode($it['colors'], true) ?: []];
+                }
+                $renders[] = ['id' => (int)$r['id'], 'hint' => $r['hint'], 'items' => $its];
+            }
+            out(['jobs' => $rows, 'avatar' => $avatar, 'renders' => $renders]);
+        case 'avatar_raw':
+            $f = DATA_DIR . '/raw/avatar-' . (int)($_GET['n'] ?? 0) . '.jpg';
+            if (!is_file($f)) fail('No such photo', 404);
+            header('Content-Type: image/jpeg');
+            readfile($f);
+            exit;
+        case 'avatar_claim':
+            set_meta(['avatar_status' => 'processing', 'avatar_error' => '', 'avatar_updated' => $now]);
+            out(['ok' => true]);
+        case 'avatar_result':
+            $v = (int)meta('avatar_img', '0') + 1;
+            save_upload($_FILES['avatar'] ?? ['error' => UPLOAD_ERR_NO_FILE], DATA_DIR . "/img/avatar-$v.webp");
+            @unlink(DATA_DIR . '/img/avatar-' . ($v - 1) . '.webp');
+            foreach (glob(DATA_DIR . '/raw/avatar-*.jpg') ?: [] as $f) unlink($f);
+            set_meta(['avatar_status' => 'ready', 'avatar_img' => $v, 'avatar_updated' => $now]);
+            out(['ok' => true]);
+        case 'avatar_fail':
+            set_meta(['avatar_status' => 'failed', 'avatar_error' => mb_substr((string)($_POST['error'] ?? ''), 0, 300), 'avatar_updated' => $now]);
+            out(['ok' => true]);
+        case 'render_claim':
+            q("UPDATE renders SET status = 'processing', error = '', updated_at = ? WHERE id = ?", [$now, $id]);
+            out(['ok' => true]);
+        case 'render_result':
+            $r = render_row($id);
+            $v = (int)$r['img'] + 1;
+            save_upload($_FILES['render'] ?? ['error' => UPLOAD_ERR_NO_FILE], DATA_DIR . "/img/render-$id-$v.webp");
+            @unlink(DATA_DIR . "/img/render-$id-" . ($v - 1) . '.webp');
+            q("UPDATE renders SET status = 'ready', img = ?, updated_at = ? WHERE id = ?", [$v, $now, $id]);
+            out(['ok' => true]);
+        case 'render_fail':
+            q("UPDATE renders SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", [mb_substr((string)($_POST['error'] ?? ''), 0, 300), $now, $id]);
+            out(['ok' => true]);
         case 'raw':
             $f = DATA_DIR . "/raw/$id.jpg";
             if (!is_file($f)) fail('No photo waiting for this item', 404);
@@ -194,8 +303,11 @@ function export(): array
     return [
         'exported_at' => date('c'),
         'items' => array_map('public_item', q('SELECT * FROM items ORDER BY id')->fetchAll()),
-        'outfits' => array_map(fn($o) => ['id' => (int)$o['id'], 'name' => $o['name'], 'items' => json_decode($o['items'], true), 'created_at' => (int)$o['created_at']],
+        'outfits' => array_map(fn($o) => ['id' => (int)$o['id'], 'name' => $o['name'], 'items' => json_decode($o['items'], true),
+            'render_id' => $o['render_id'] === null ? null : (int)$o['render_id'], 'created_at' => (int)$o['created_at']],
             q('SELECT * FROM outfits ORDER BY id')->fetchAll()),
+        'renders' => array_map('public_render', q('SELECT * FROM renders ORDER BY id')->fetchAll()),
+        'avatar' => avatar_state(),
     ];
 }
 
@@ -328,8 +440,23 @@ function delete_item(int $id): void
     delete_files($id);
 }
 
+function send_webp(string $f): never
+{
+    if (!is_file($f)) { http_response_code(404); exit; }
+    header('Content-Type: image/webp');
+    header('Cache-Control: private, max-age=31536000, immutable');
+    header('Content-Length: ' . filesize($f));
+    readfile($f);
+    exit;
+}
+
 function send_image(): never
 {
+    if (($_GET['img'] ?? '') === 'avatar') send_webp(DATA_DIR . '/img/avatar-' . (int)meta('avatar_img', '0') . '.webp');
+    if (isset($_GET['render'])) {
+        $r = q('SELECT img FROM renders WHERE id = ?', [(int)$_GET['render']])->fetch();
+        send_webp($r ? DATA_DIR . '/img/render-' . (int)$_GET['render'] . '-' . (int)$r['img'] . '.webp' : '');
+    }
     $id = (int)($_GET['img'] ?? 0);
     $kind = ($_GET['k'] ?? 'cut') === 'photo' ? 'photo' : 'cut';
     $it = q('SELECT img FROM items WHERE id = ?', [$id])->fetch();
@@ -358,10 +485,10 @@ if ($action === 'login') {
     out(['ok' => true]);
 }
 if (!authed()) {
-    if (isset($_GET['img'])) { http_response_code(401); exit; }
+    if (isset($_GET['img']) || isset($_GET['render'])) { http_response_code(401); exit; }
     fail('Login required', 401);
 }
-if (isset($_GET['img'])) send_image();
+if (isset($_GET['img']) || isset($_GET['render'])) send_image();
 
 $id = (int)($in['id'] ?? $_POST['id'] ?? 0);
 switch ($action) {
@@ -394,12 +521,34 @@ switch ($action) {
         delete_item($id);
         out(['ok' => true]);
     case 'outfit_save':
-        $items = array_filter(array_map('intval', (array)($in['items'] ?? [])));
+        $items = slot_items((array)($in['items'] ?? []));
         if (!$items) fail('Put something on first');
         $name = mb_substr(trim((string)($in['name'] ?? '')), 0, 60) ?: 'Outfit ' . date('j M');
-        if (!empty($in['outfit'])) q('UPDATE outfits SET name = ?, items = ? WHERE id = ?', [$name, json_encode($items), (int)$in['outfit']]);
-        else q('INSERT INTO outfits (name, items, created_at) VALUES (?, ?, ?)', [$name, json_encode($items), time()]);
+        $rid = (int)($in['render'] ?? 0) ?: null;
+        if (!empty($in['outfit'])) q('UPDATE outfits SET name = ?, items = ?, render_id = ? WHERE id = ?', [$name, json_encode($items), $rid, (int)$in['outfit']]);
+        else q('INSERT INTO outfits (name, items, render_id, created_at) VALUES (?, ?, ?, ?)', [$name, json_encode($items), $rid, time()]);
         out(['ok' => true]);
+    case 'render':
+        $items = slot_items((array)($in['items'] ?? []));
+        if (!$items) fail('Pick some clothes first');
+        if (meta('avatar_status', 'none') === 'none') fail('Make your Sim first');
+        $now = time();
+        q('INSERT INTO renders (items, hint, created_at, updated_at) VALUES (?, ?, ?, ?)',
+            [json_encode($items), mb_substr(trim((string)($in['hint'] ?? '')), 0, 300), $now, $now]);
+        out(['render' => public_render(render_row((int)db()->lastInsertId()))]);
+    case 'avatar_upload':
+        $files = $_FILES['photos'] ?? null;
+        if (!$files || !is_array($files['name'])) fail('No photos');
+        if (count($files['name']) > 3) fail('At most 3 photos');
+        foreach (glob(DATA_DIR . '/raw/avatar-*.jpg') ?: [] as $f) unlink($f);
+        foreach (array_keys($files['name']) as $n)
+            save_upload(['error' => $files['error'][$n], 'size' => $files['size'][$n], 'tmp_name' => $files['tmp_name'][$n]], DATA_DIR . '/raw/avatar-' . ($n + 1) . '.jpg');
+        set_meta(['avatar_status' => 'queued', 'avatar_error' => '', 'avatar_hint' => mb_substr(trim((string)($_POST['hint'] ?? '')), 0, 300), 'avatar_updated' => time()]);
+        out(['avatar' => avatar_state()]);
+    case 'avatar_redo':
+        if (meta('avatar_status', 'none') === 'none') fail('Upload photos of yourself first');
+        set_meta(['avatar_status' => 'queued', 'avatar_error' => '', 'avatar_hint' => mb_substr(trim((string)($in['hint'] ?? '')), 0, 300), 'avatar_updated' => time()]);
+        out(['avatar' => avatar_state()]);
     case 'outfit_delete':
         q('DELETE FROM outfits WHERE id = ?', [(int)($in['outfit'] ?? 0)]);
         out(['ok' => true]);

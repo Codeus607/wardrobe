@@ -1,6 +1,6 @@
 # Wardrobe
 
-A private, self-hosted digital wardrobe. Photograph each piece of clothing with your phone, however wrinkled. A worker on your home server turns every photo into a clean, ironed-looking product shot, cuts it out, and suggests tags. Then you dress a paper doll with your own clothes and save outfits.
+A private, self-hosted digital wardrobe. Photograph each piece of clothing with your phone, however wrinkled. A worker on your home server turns every photo into a clean, ironed-looking product shot, cuts it out, and suggests tags. Then a 3D game-style Sim of you, made from your own photos, wears any outfit you pick from your real clothes.
 
 Everything runs locally: image editing in ComfyUI, tagging with a vision model in Ollama. No paid APIs.
 
@@ -27,7 +27,7 @@ phone ──upload──▶ website (PHP + SQLite)  ◀──polls every 20 s─
    - **just cut out my photo** if the AI changed a detail you care about.
    - **front and back**: upload both photos, then on the back photo tap *is the back of…* and pick the front. Or open an item and use *add back photo*.
 3. **closet**: everything, filtered by type, searchable (colour, brand, size, occasion…).
-4. **dress up**: a figure with slots (hat, jacket, sweater, top, dress, bottom, shoes). Use ‹ › to cycle or tap the name to pick. Flip to the back view, save outfits, tap a saved outfit to load it.
+4. **dress up**: the first time, upload 1–3 full-body photos of yourself: the home server turns them into your Sim (stylised 3D game character, same face/glasses/hair/beard). Then pick a top, sweater, jacket, bottom, shoes, hat from your closet and tap **✨ dress me**: about a minute later your Sim wears exactly those pieces. Save it as an outfit (saved outfits keep their picture, so browsing them is instant), or **↻ regenerate** with a note ("tuck the shirt in"). No shoes picked = plain white sneakers. **my sim** at the bottom: regenerate your Sim with a note ("less muscular") or from new photos.
 
 Tags: name, category, size, brand, material, colour, occasion (sport / lounge / casual / going out / work / formal), season, warmth (1–5), notes. The AI fills in the empty ones the first time. Your edits are never overwritten.
 
@@ -68,7 +68,8 @@ Data goes to `/opt/docker/appdata/wardrobe` (change with `WARDROBE_DATA`):
 - `items/<id>/original.jpg`, `clean.png` (AI product shot), `cutout.png` (full-size transparent)
 - `wardrobe.json` + `backups/wardrobe-YYYY-MM-DD.json`: the item list with all tags and outfits, saved daily (60 days)
 - `trash/`: files of items deleted in the app (moved here, never deleted)
+- `avatar/photos/` (your photos), `avatar/avatar.png` (your Sim) + `avatar/history/`, `renders/<id>.png` (outfit pictures)
 
-Speed on an RTX 4060: about 30–60 s per photo for the product shot plus a few seconds for tags. While a batch runs the worker frees ComfyUI's VRAM before tagging, so the vision model fits.
+Speed on an RTX 4060: about 30–60 s per photo for the product shot plus a few seconds for tags; 50–90 s for your Sim in an outfit (the avatar plus each garment's cut-out go to Qwen Image edit as reference images). While a batch runs the worker frees ComfyUI's VRAM before tagging, so the vision model fits.
 
 Test without the website: `docker compose run --rm wardrobe-worker python /app/wardrobe_worker.py test /data/photo.jpg`

@@ -1,4 +1,4 @@
-// Wardrobe: closet, review queue, uploads and a dress-up doll. Vanilla JS, talks to api.php.
+// Wardrobe: closet, review queue, uploads and dress-up with your own Sim. Vanilla JS, talks to api.php.
 'use strict';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -55,8 +55,9 @@ async function refresh() {
 
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (S.items.some(i => i.status === 'queued' || i.status === 'processing'))
-    pollTimer = setTimeout(async () => { await refresh().catch(() => {}); if (!editing()) route(); }, 10000);
+  const busy = st => st === 'queued' || st === 'processing';
+  if (S.items.some(i => busy(i.status)) || S.renders.some(r => busy(r.status)) || busy(S.avatar.status))
+    pollTimer = setTimeout(async () => { await refresh().catch(() => {}); if (!editing()) route(true); }, 8000);
 }
 // don't redraw under the user's fingers while they type
 const editing = () => document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
@@ -87,11 +88,11 @@ function showLogin() {
 
 // ---------- routing ----------
 
-function route() {
+function route(keepScroll) {
   const [view, arg] = (location.hash.slice(1) || 'closet').split('/');
   for (const a of document.querySelectorAll('#tabs a')) a.classList.toggle('on', a.dataset.tab === view);
   ({ closet, review, add, doll, item: () => itemView(+arg) }[view] || closet)();
-  window.scrollTo(0, 0);
+  if (!keepScroll) window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', () => route());
 
@@ -393,129 +394,176 @@ function editor(it, { reviewing }) {
   return el;
 }
 
-// ---------- dress-up doll ----------
+// ---------- dress up: your Sim, rendered on the home server ----------
 
-// slot boxes in the figure's 200 x 470 coordinates: [x, y, w, h, align]
 const SLOTS = [
-  ['head', 'hat', [68, 0, 64, 46, 'end']],
-  ['outer', 'jacket', [26, 58, 148, 200, 'start']],
-  ['mid', 'sweater', [34, 60, 132, 175, 'start']],
-  ['tops', 'top', [38, 62, 124, 165, 'start']],
-  ['dress', 'dress', [40, 62, 120, 280, 'start']],
-  ['bottom', 'bottom', [52, 196, 96, 236, 'start']],
-  ['shoes', 'shoes', [52, 418, 96, 50, 'end']],
+  ['tops', 'top'], ['mid', 'sweater'], ['outer', 'jacket'], ['bottom', 'bottom'],
+  ['dress', 'dress'], ['shoes', 'shoes'], ['head', 'hat'],
 ];
-const DRAW_ORDER = ['bottom', 'dress', 'shoes', 'tops', 'mid', 'outer', 'head'];
-const FIGURE = `<svg class="body" viewBox="0 0 200 470" aria-hidden="true"><g fill="#4c566a" opacity="0.55">
-  <circle cx="100" cy="30" r="20"/><rect x="92" y="46" width="16" height="16" rx="4"/>
-  <path d="M60 66 Q100 56 140 66 L150 92 L146 190 Q100 204 54 190 L50 92 Z"/>
-  <path d="M60 68 Q44 74 40 100 L30 196 Q30 206 38 206 L46 202 L56 104 Z"/><path d="M140 68 Q156 74 160 100 L170 196 Q170 206 162 206 L154 202 L144 104 Z"/>
-  <path d="M56 186 Q100 200 144 186 L142 300 L134 420 L108 420 L102 240 L98 240 L92 420 L66 420 L58 300 Z"/>
-  <ellipse cx="80" cy="430" rx="16" ry="8"/><ellipse cx="120" cy="430" rx="16" ry="8"/></g></svg>`;
-
 let outfit = JSON.parse(localStorage.getItem('wr_outfit') || '{}');
-let dollBack = false;
+let shown = +localStorage.getItem('wr_render') || 0;   // render on stage (0 = the bare Sim)
 let editingOutfit = 0;
+let openSlot = '';
 
-function slotItems(slot) {
-  return S.items.filter(i => !i.parent_id && i.img && groupOf(i.category) === slot).sort((a, b) => a.id - b.id);
+const rimg = r => r && r.img ? `api.php?render=${r.id}&v=${r.img}` : '';
+const avatarImg = () => S.avatar.img ? `api.php?img=avatar&v=${S.avatar.img}` : '';
+const sameItems = (a, b) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
+const slotItems = slot => S.items.filter(i => !i.parent_id && i.img && groupOf(i.category) === slot).sort((a, b) => a.id - b.id);
+const busy = st => st === 'queued' || st === 'processing';
+
+function saveLocal() {
+  localStorage.setItem('wr_outfit', JSON.stringify(outfit));
+  localStorage.setItem('wr_render', shown);
+}
+
+// the newest render of exactly this outfit (ready or on its way): no need to render it again
+function renderFor(items) {
+  return S.renders.filter(r => r.status !== 'failed' && sameItems(r.items, items)).sort((a, b) => b.id - a.id)[0];
 }
 
 function doll() {
   for (const k of Object.keys(outfit)) if (!S.byId[outfit[k]]) delete outfit[k];
-  localStorage.setItem('wr_outfit', JSON.stringify(outfit));
-  const slots = SLOTS.filter(([s]) => slotItems(s).length);
-  const layers = DRAW_ORDER.map(s => {
-    const id = outfit[s];
-    if (!id) return '';
-    const it = dollBack && S.backOf[id] ? S.backOf[id] : S.byId[id];
-    const [x, y, w, h, al] = SLOTS.find(z => z[0] === s)[2];
-    return `<div class="layer" style="left:${x / 2}%;top:${y / 4.7}%;width:${w / 2}%;height:${h / 4.7}%;align-items:flex-${al}"><img src="${img(it)}" alt=""></div>`;
-  }).join('');
+  const av = S.avatar;
+  if (av.status === 'none' || (!av.img && av.status === 'failed')) return simSetup();
+
+  const cur = S.renders.find(r => r.id === shown) || null;
+  const chosen = Object.keys(outfit).length > 0;
+  const matches = cur && sameItems(cur.items, outfit);
+  let stage;
+  if (cur && busy(cur.status)) stage = `<img class="sim dim" src="${avatarImg()}" alt=""><div class="overlay spin">dressing you · about a minute</div>`;
+  else if (cur && cur.status === 'ready') stage = `<img class="sim" src="${rimg(cur)}" alt="">`;
+  else stage = `<img class="sim" src="${avatarImg()}" alt="">` + (cur && cur.status === 'failed' ? `<div class="overlay err">failed: ${esc(cur.error)}</div>` : '');
+  if (busy(av.status)) stage += `<div class="overlay top spin">making a new Sim</div>`;
+
   app.innerHTML = `
-    <div class="doll-wrap">
-      <div class="stage">${FIGURE}${layers}</div>
+    <div class="dress">
+      <div class="stage">${stage}</div>
       <div>
-        <div class="slots">${slots.length ? slots.map(([s, label]) => {
+        <div class="slots">${SLOTS.filter(([s]) => slotItems(s).length).map(([s, label]) => {
           const it = S.byId[outfit[s]];
-          return `<div class="slot"><span class="nm">${label}</span><button class="arrow" data-cycle="${s}" data-d="-1">‹</button>
-            <button class="cur ${it ? '' : 'none'}" data-pickslot="${s}">${it ? esc(it.name || it.category) : '—'}</button>
-            <button class="arrow" data-cycle="${s}" data-d="1">›</button></div>`;
-        }).join('') : '<p class="muted small">Approve a few items in review first.</p>'}</div>
-        <div data-slotpick></div>
-        <div class="row" style="margin-top:10px">
-          <button class="btn go" data-act="save">${editingOutfit ? 'update outfit' : 'save outfit'}</button>
-          <button class="btn" data-act="flip">${dollBack ? 'front' : 'back'} view</button>
-          <button class="btn" data-act="clear">clear</button>
+          return `<button class="slot ${openSlot === s ? 'open' : ''}" data-slot="${s}"><span class="nm">${label}</span>
+            <span class="th">${it ? `<img src="${img(it)}" alt="">` : ''}</span><span class="cur ${it ? '' : 'none'}">${it ? esc(it.name || it.category) : 'none'}</span><span class="nm">▾</span></button>
+            ${openSlot === s ? `<div class="pick"><button data-set="${s}" data-id="" class="${it ? '' : 'on'}"><span class="none">none</span></button>${slotItems(s).map(i =>
+              `<button data-set="${s}" data-id="${i.id}" class="${outfit[s] === i.id ? 'on' : ''}" title="${esc(i.name)}"><img src="${img(i)}" alt=""></button>`).join('')}</div>` : ''}`;
+        }).join('') || '<p class="muted small">Approve a few items in review first.</p>'}</div>
+        <div class="row" style="margin-top:12px">
+          ${matches && !busy(cur.status) && cur.status === 'ready'
+            ? `<button class="btn go" data-act="save">${editingOutfit ? 'update outfit' : 'save outfit'}</button>`
+            : `<button class="btn go" data-act="dress" ${chosen && !(cur && matches && busy(cur.status)) ? '' : 'disabled'}>✨ dress me</button>`}
+          ${chosen ? '<button class="btn" data-act="clear">clear</button>' : ''}
         </div>
+        ${matches && cur.status === 'ready' ? `<div class="fix"><textarea data-hint rows="2" placeholder="Not right? Say what to fix (optional): tuck the shirt in · the jacket is longer · sleeves rolled up"></textarea>
+          <div class="row"><button class="btn redo" data-act="again">↻ regenerate</button></div></div>` : ''}
       </div>
     </div>
-    ${S.outfits.length ? `<h2>outfits</h2><div class="outfits">${S.outfits.slice().reverse().map(o => `
-      <button class="outfit" data-outfit="${o.id}"><span class="x" data-del="${o.id}">×</span><div class="mini">
-        ${DRAW_ORDER.slice().reverse().map(s => o.items[s] && S.byId[o.items[s]] ? `<img src="${img(S.byId[o.items[s]])}" alt="">` : '').join('')}
-      </div><b>${esc(o.name)}</b></button>`).join('')}</div>` : ''}`;
-
-  app.onclick = async e => {
-    const b = e.target.closest('button,[data-del]');
-    if (!b) return;
-    if (b.dataset.del) {
-      e.stopPropagation();
-      const o = S.outfits.find(x => x.id === +b.dataset.del);
-      if (confirm('Delete the outfit "' + o.name + '"?')) {
-        await api('outfit_delete', { outfit: o.id });
-        if (editingOutfit === o.id) editingOutfit = 0;
-        await refresh(); doll();
-      }
-      return;
-    }
-    if (b.dataset.cycle) {
-      const s = b.dataset.cycle, list = [null, ...slotItems(s).map(i => i.id)];
-      const at = list.indexOf(outfit[s] || null);
-      setSlot(s, list[(at + +b.dataset.d + list.length) % list.length]);
-      return;
-    }
-    if (b.dataset.pickslot) {
-      const s = b.dataset.pickslot, box = $('[data-slotpick]');
-      if (box.dataset.open === s) { box.innerHTML = ''; box.dataset.open = ''; return; }
-      box.dataset.open = s;
-      box.innerHTML = `<div class="pick"><button data-set="${s}" data-id=""><span class="none">none</span></button>${slotItems(s).map(i =>
-        `<button data-set="${s}" data-id="${i.id}" class="${outfit[s] === i.id ? 'on' : ''}" title="${esc(i.name)}"><img src="${img(i)}" alt=""></button>`).join('')}</div>`;
-      return;
-    }
-    if (b.dataset.set) { setSlot(b.dataset.set, +b.dataset.id || null); return; }
-    if (b.dataset.outfit) {
-      const o = S.outfits.find(x => x.id === +b.dataset.outfit);
-      outfit = { ...o.items };
-      editingOutfit = o.id;
-      doll();
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
-    switch (b.dataset.act) {
-      case 'flip': dollBack = !dollBack; doll(); return;
-      case 'clear': outfit = {}; editingOutfit = 0; doll(); return;
-      case 'save': {
-        const old = S.outfits.find(o => o.id === editingOutfit);
-        const name = prompt('Name this outfit', old ? old.name : '');
-        if (name === null) return;
-        try {
-          await api('outfit_save', { outfit: editingOutfit, name, items: outfit });
-          await refresh(); toast('outfit saved'); editingOutfit = 0; doll();
-        } catch (err) { toast(err.message, true); }
-      }
-    }
-  };
+    ${S.outfits.length ? `<h2>outfits</h2><div class="outfits">${S.outfits.slice().reverse().map(o => {
+      const r = S.renders.find(x => x.id === o.render_id);
+      return `<button class="outfit ${editingOutfit === o.id ? 'on' : ''}" data-outfit="${o.id}"><span class="x" data-del="${o.id}">×</span>
+        <div class="mini">${r && r.img ? `<img src="${rimg(r)}" alt="">` : Object.values(o.items).map(id => S.byId[id] ? `<img class="flat" src="${img(S.byId[id])}" alt="">` : '').join('')}</div>
+        <b>${esc(o.name)}</b></button>`;
+    }).join('')}</div>` : ''}
+    <h2>my sim</h2>
+    <div class="simcard">
+      <img src="${avatarImg()}" alt="">
+      <div>
+        <p class="small muted">Not happy with your Sim? Say what to change, or start over from new photos (1 to 3 full-body photos, standing straight).</p>
+        <textarea data-avhint rows="2" placeholder="e.g. hair a bit shorter · less muscular · rounder glasses">${esc(av.hint)}</textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="btn redo" data-act="avredo" ${busy(av.status) ? 'disabled' : ''}>↻ regenerate my Sim</button>
+          <label class="btn">new photos<input type="file" accept="image/*" multiple data-act="avphotos" hidden></label>
+        </div>
+        ${av.status === 'failed' ? `<p class="err-line">${esc(av.error)}</p>` : ''}
+      </div>
+    </div>`;
+  saveLocal();
 }
 
-function setSlot(s, id) {
-  if (id) outfit[s] = id; else delete outfit[s];
-  // a dress replaces top + bottom, and the other way round
-  if (id && s === 'dress') { delete outfit.tops; delete outfit.bottom; }
-  if (id && (s === 'tops' || s === 'bottom')) delete outfit.dress;
-  const open = $('[data-slotpick]')?.dataset.open;
-  doll();
-  if (open) $(`[data-pickslot="${open}"]`)?.click();
+function simSetup() {
+  const av = S.avatar;
+  app.innerHTML = `<div class="editor center" style="padding:28px 18px">
+    <h2 style="margin-top:0">make your sim</h2>
+    ${busy(av.status) ? `<p class="spin">The home server is making your Sim · about a minute</p>` : `
+    <p class="muted small">Choose 1 to 3 full-body photos of yourself, standing straight, ideally in fitted clothes. Your Sim is made from them once, then wears every outfit.</p>
+    <textarea data-avhint rows="2" style="width:100%;margin:8px 0" placeholder="optional: anything to change, e.g. a bit more muscular">${esc(av.hint)}</textarea>
+    <label class="btn go">choose photos<input type="file" accept="image/*" multiple data-act="avphotos" hidden></label>
+    ${av.status === 'failed' ? `<p class="err-line">${esc(av.error)}</p>` : ''}`}
+  </div>`;
 }
+
+async function uploadAvatar(files) {
+  files = [...files].slice(0, 3);
+  if (!files.length) return;
+  const fd = new FormData();
+  for (const f of files) fd.append('photos[]', await shrink(f), 'me.jpg');
+  fd.append('hint', $('[data-avhint]')?.value || '');
+  toast('uploading…');
+  try { await api('avatar_upload', fd, true); await refresh(); toast('sent to the home server'); doll(); }
+  catch (e) { if (e.message !== 'login') toast(e.message, true); }
+}
+
+app.addEventListener('change', e => {
+  if (e.target.dataset.act === 'avphotos') uploadAvatar(e.target.files);
+});
+
+app.addEventListener('click', async e => {
+  if (!location.hash.startsWith('#doll')) return;
+  const b = e.target.closest('button,[data-del]');
+  if (!b) return;
+  const fail = err => { if (err.message !== 'login') toast(err.message, true); };
+  if (b.dataset.del) {
+    e.stopPropagation();
+    const o = S.outfits.find(x => x.id === +b.dataset.del);
+    if (!confirm('Delete the outfit "' + o.name + '"?')) return;
+    try { await api('outfit_delete', { outfit: o.id }); if (editingOutfit === o.id) editingOutfit = 0; await refresh(); doll(); } catch (err) { fail(err); }
+    return;
+  }
+  if (b.dataset.slot) { openSlot = openSlot === b.dataset.slot ? '' : b.dataset.slot; doll(); return; }
+  if (b.dataset.set) {
+    const s = b.dataset.set, id = +b.dataset.id || null;
+    if (id) outfit[s] = id; else delete outfit[s];
+    // a dress replaces top + bottom, and the other way round
+    if (id && s === 'dress') { delete outfit.tops; delete outfit.bottom; }
+    if (id && (s === 'tops' || s === 'bottom')) delete outfit.dress;
+    const r = renderFor(outfit);
+    shown = r ? r.id : 0;
+    doll();
+    return;
+  }
+  if (b.dataset.outfit) {
+    const o = S.outfits.find(x => x.id === +b.dataset.outfit);
+    outfit = { ...o.items };
+    editingOutfit = o.id;
+    const r = S.renders.find(x => x.id === o.render_id) || renderFor(outfit);
+    shown = r ? r.id : 0;
+    openSlot = '';
+    doll();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
+  switch (b.dataset.act) {
+    case 'clear': outfit = {}; shown = 0; editingOutfit = 0; openSlot = ''; doll(); return;
+    case 'dress':
+    case 'again':
+      try {
+        const { render } = await api('render', { items: outfit, hint: $('[data-hint]')?.value || '' });
+        await refresh(); shown = render.id; openSlot = ''; doll();
+        toast('sent to the home server · about a minute');
+      } catch (err) { fail(err); }
+      return;
+    case 'save': {
+      const old = S.outfits.find(o => o.id === editingOutfit);
+      const name = prompt('Name this outfit', old ? old.name : '');
+      if (name === null) return;
+      try { await api('outfit_save', { outfit: editingOutfit, name, items: outfit, render: shown }); editingOutfit = 0; await refresh(); toast('outfit saved'); doll(); }
+      catch (err) { fail(err); }
+      return;
+    }
+    case 'avredo':
+      try { await api('avatar_redo', { hint: $('[data-avhint]').value }); await refresh(); toast('sent to the home server · about a minute'); doll(); }
+      catch (err) { fail(err); }
+      return;
+  }
+});
 
 // ---------- start ----------
 
